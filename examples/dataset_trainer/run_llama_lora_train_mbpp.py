@@ -60,7 +60,7 @@ def _load_mbpp_texts(max_n: int) -> List[str]:
 
 
 def main() -> None:
-	example_dir = Path(__file__).resolve().parent
+	example_dir = Path(__file__).resolve()
 	artifacts_root = example_dir / "datasets" / "hf_lora_mbpp"
 	paths = TrainPaths(
 		adapters_dir=artifacts_root / "lora_adapter",
@@ -72,13 +72,6 @@ def main() -> None:
 	# If not specified, prefer GPUs 0,1
 	if not os.getenv("CUDA_VISIBLE_DEVICES"):
 		os.environ["CUDA_VISIBLE_DEVICES"] = "0,1"
-
-	# Ensure repo root on sys.path for local module imports (datasets_loader, etc.)
-	repo_root = Path(__file__).resolve().parents
-	if str(repo_root) not in sys.path:
-		sys.path.insert(0, str(repo_root))
-	py_path = os.environ.get("PYTHONPATH") or ""
-	os.environ["PYTHONPATH"] = f"{str(repo_root)}{(':' + py_path) if py_path else ''}"
 
 	model_id = os.getenv("LLAMA_MODEL_ID", "meta-llama/Llama-3.1-8B-Instruct")
 	max_n = int(os.getenv("MBPP_MAX_N", "120"))
@@ -204,16 +197,56 @@ def main() -> None:
 	except Exception:
 		pass
 
+	# Trainer with custom loss that avoids passing labels to model forward
+	from transformers import Trainer, TrainingArguments  # type: ignore
+	class LossTrainer(Trainer):
+		def __init__(self, pad_id: int, *args, **kwargs) -> None:
+			super().__init__(*args, **kwargs)
+			self._pad_id = int(pad_id)
+		def compute_loss(self, model, inputs, return_outputs: bool = False, num_items_in_batch=None):
+			labels = inputs.get("labels", None)
+			if labels is None:
+				return super().compute_loss(model, inputs, return_outputs=return_outputs)
+			inp = {k: v for k, v in inputs.items() if k != "labels"}
+			outputs = model(**inp)
+			logits = outputs.get("logits")
+			vocab = logits.size(-1)
+			shift_logits = logits[..., :-1, :].contiguous()
+			shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
+			shift_labels = shift_labels.masked_fill(shift_labels == int(self._pad_id), -100)
+			loss = F.cross_entropy(
+				shift_logits.view(-1, vocab),
+				shift_labels.view(-1),
+				ignore_index=-100,
+			)
+			return (loss, outputs) if return_outputs else loss
+
 	# Build dataset(s) via configurable loader (local-first, then HF)
 	datasets_cfg = os.getenv("DATASETS_CONFIG", "")
-	train_new_only = os.getenv("TRAIN_NEW_ONLY", "0") == "1"
 	sequential = os.getenv("SEQUENTIAL_TRAIN", "1") == "1"
+	# In sequential mode, default to skipping datasets we've already trained
+	train_new_only = os.getenv("TRAIN_NEW_ONLY", "1" if sequential else "0") == "1"
 	loaded_names: List[str] = []
 	total_samples = 0
 	from datasets import Dataset as HFDataset  # type: ignore
 	if sequential:
+		iter_program_texts = None
 		try:
-			from examples.scripts.datasets_loader import iter_program_texts  # type: ignore
+			from examples.scripts.datasets_loader import iter_program_texts as _ipt  # type: ignore
+			iter_program_texts = _ipt
+		except Exception:
+			# Fallback: import from file path to avoid relying on PYTHONPATH
+			try:
+				import importlib.util as _imputil  # type: ignore
+				_loader_path = (example_dir.parent / "scripts" / "datasets_loader.py").resolve()
+				_spec = _imputil.spec_from_file_location("datasets_loader", str(_loader_path))
+				if _spec and _spec.loader:
+					_mod = _imputil.module_from_spec(_spec)
+					_spec.loader.exec_module(_mod)  # type: ignore
+					iter_program_texts = getattr(_mod, "iter_program_texts", None)  # type: ignore
+			except Exception:
+				iter_program_texts = None
+		if iter_program_texts is not None:
 			source_iter = iter_program_texts(
 				example_dir=str(example_dir),
 				config_path=datasets_cfg or None,
@@ -282,11 +315,23 @@ def main() -> None:
 					out = tok(row["text"], truncation=True, max_length=context_len, padding="max_length")
 					return out
 				tokenized = raw.map(_tok_fn, batched=False, remove_columns=["text"])
-		except Exception:
-			# Fall through to non-sequential path on error
+		else:
+			# Fall through to non-sequential path on missing iterator
 			sequential = False
 	if not sequential:
-		from examples.scripts.datasets_loader import load_program_texts  # type: ignore
+		try:
+			from examples.scripts.datasets_loader import load_program_texts  # type: ignore
+		except Exception:
+			# Fallback: load loader directly from file path without altering sys.path
+			import importlib.util as _imputil  # type: ignore
+			_loader_path = (example_dir.parent / "scripts" / "datasets_loader.py").resolve()
+			_spec = _imputil.spec_from_file_location("datasets_loader", str(_loader_path))
+			if _spec and _spec.loader:
+				_mod = _imputil.module_from_spec(_spec)
+				_spec.loader.exec_module(_mod)  # type: ignore
+				load_program_texts = getattr(_mod, "load_program_texts")  # type: ignore
+			else:
+				raise
 		texts, loaded_names = load_program_texts(
 			example_dir=str(example_dir),
 			config_path=datasets_cfg or None,
@@ -329,29 +374,6 @@ def main() -> None:
 			fp16=False if torch.cuda.is_available() else False,
 		)
 	
-	class LossTrainer(Trainer):
-		def __init__(self, pad_id: int, *args, **kwargs) -> None:
-			super().__init__(*args, **kwargs)
-			self._pad_id = int(pad_id)
-		def compute_loss(self, model, inputs, return_outputs: bool = False, num_items_in_batch=None):
-			labels = inputs.get("labels", None)
-			if labels is None:
-				return super().compute_loss(model, inputs, return_outputs=return_outputs)
-			# Do not pass labels to model to avoid internal loss on mixed devices
-			inp = {k: v for k, v in inputs.items() if k != "labels"}
-			outputs = model(**inp)
-			logits = outputs.get("logits")
-			vocab = logits.size(-1)
-			shift_logits = logits[..., :-1, :].contiguous()
-			shift_labels = labels[..., 1:].contiguous().to(shift_logits.device)
-			shift_labels = shift_labels.masked_fill(shift_labels == int(self._pad_id), -100)
-			loss = F.cross_entropy(
-				shift_logits.view(-1, vocab),
-				shift_labels.view(-1),
-				ignore_index=-100,
-			)
-			return (loss, outputs) if return_outputs else loss
-
 	if not sequential:
 		trainer = LossTrainer(
 			pad_id=pad_id,

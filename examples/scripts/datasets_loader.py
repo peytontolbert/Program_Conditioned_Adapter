@@ -91,7 +91,13 @@ def load_program_texts(example_dir: str, config_path: str | None = None, train_n
 	cache_dir.mkdir(parents=True, exist_ok=True)
 	sources: List[Dict[str, Any]] = list(cfg.get("sources") or [])
 	streaming = os.getenv("HF_DATASETS_STREAMING", "1") == "1"
-	default_max_n = int(os.getenv("DATASET_MAX_N_PER_SOURCE", "200"))
+	full_datasets = os.getenv("FULL_DATASETS", "1") == "1"
+	# Empty/0 -> unlimited by default
+	_default_env = os.getenv("DATASET_MAX_N_PER_SOURCE", "") or "0"
+	try:
+		default_max_n_val = int(_default_env)
+	except Exception:
+		default_max_n_val = 0
 
 	# Optional program state to support "train new only"
 	seen: List[str] = []
@@ -110,9 +116,12 @@ def load_program_texts(example_dir: str, config_path: str | None = None, train_n
 			continue
 		if train_new_only and name in seen:
 			continue
-		max_n = src.get("max_n")
-		if max_n is None:
-			max_n = default_max_n
+		if full_datasets:
+			max_n = None
+		else:
+			max_n = src.get("max_n")
+			if max_n is None and default_max_n_val > 0:
+				max_n = default_max_n_val
 		text_key = str(src.get("text_key") or "text").strip()
 		subset = src.get("subset")
 		split = str(src.get("split") or "train").strip()
@@ -158,7 +167,12 @@ def iter_program_texts(example_dir: str, config_path: str | None = None, train_n
 	cache_dir.mkdir(parents=True, exist_ok=True)
 	sources: List[Dict[str, Any]] = list(cfg.get("sources") or [])
 	streaming = os.getenv("HF_DATASETS_STREAMING", "1") == "1"
-	default_max_n = int(os.getenv("DATASET_MAX_N_PER_SOURCE", "200"))
+	full_datasets = os.getenv("FULL_DATASETS", "1") == "1"
+	_default_env = os.getenv("DATASET_MAX_N_PER_SOURCE", "") or "0"
+	try:
+		default_max_n_val = int(_default_env)
+	except Exception:
+		default_max_n_val = 0
 	max_sources = int(os.getenv("DATASET_LIMIT_SOURCES", "0") or "0")  # 0 means no limit
 
 	seen: List[str] = []
@@ -176,9 +190,12 @@ def iter_program_texts(example_dir: str, config_path: str | None = None, train_n
 			continue
 		if train_new_only and name in seen:
 			continue
-		max_n = src.get("max_n")
-		if max_n is None:
-			max_n = default_max_n
+		if full_datasets:
+			max_n = None
+		else:
+			max_n = src.get("max_n")
+			if max_n is None and default_max_n_val > 0:
+				max_n = default_max_n_val
 		text_key = str(src.get("text_key") or "text").strip()
 		subset = src.get("subset")
 		split = str(src.get("split") or "train").strip()

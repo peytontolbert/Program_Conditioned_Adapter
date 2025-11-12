@@ -9,3 +9,4 @@ checkpoints/
 *.pt
 *.pth
 *.pkl
+examples/program_conditioned_adapter/
