@@ -1,0 +1,11 @@
+examples/hide/
+artifacts/
+__pycache__/
+examples/dataset_trainer/datasets/
+checkpoints/
+*.lock
+*.json
+*.npz
+*.pt
+*.pth
+*.pkl
